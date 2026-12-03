@@ -1,0 +1,109 @@
+name: DevSecOps pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_LOCAL: secure-api:ci
+
+jobs:
+  test:
+    name: Unit tests + SAST
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: Unit tests
+        run: pytest -q
+      - name: SAST (bandit)
+        run: bandit -r app -ll
+
+  security-scan:
+    name: Secrets, dependencies and IaC misconfigurations (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Trivy
+        run: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+      - name: Scan repository (secrets, vulnerable dependencies, Dockerfile/Kubernetes/Terraform misconfigurations)
+        run: trivy fs --scanners secret,vuln,misconfig --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 .
+
+  terraform:
+    name: Terraform (Azure AKS, ACR, Key Vault)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  build-and-deploy:
+    name: Build, scan image, deploy to Kubernetes (kind)
+    needs: [test, security-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --build-arg BUILDKIT_INLINE_CACHE=1 -t "$IMAGE_LOCAL" .
+
+      - name: Install Trivy
+        run: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+      - name: Scan image (block on fixable HIGH/CRITICAL)
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE_LOCAL"
+
+      - name: Create Kubernetes cluster (kind)
+        uses: helm/kind-action@v1
+
+      - name: Deploy
+        run: |
+          kind load docker-image "$IMAGE_LOCAL" --name chart-testing
+          kubectl apply -f k8s/namespace.yaml
+          # The secret is generated for this run only; in AKS it comes from Azure Key Vault.
+          kubectl -n secure-api create secret generic secure-api-secrets \
+            --from-literal=api-token="$(openssl rand -hex 24)"
+          kubectl apply -f k8s/
+          kubectl -n secure-api set image deployment/secure-api api="$IMAGE_LOCAL"
+          kubectl -n secure-api rollout status deployment/secure-api --timeout=180s
+
+      - name: Smoke test
+        run: |
+          kubectl -n secure-api port-forward svc/secure-api 8080:80 &
+          sleep 5
+          curl -fsS http://127.0.0.1:8080/health
+          curl -fsS http://127.0.0.1:8080/ready
+          # Without the token, the protected endpoint must refuse access.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/protected)" = "401"
+
+      - name: Pod Security check (a root pod must be rejected)
+        run: |
+          if kubectl -n secure-api run root-test --image=busybox --overrides='{"spec":{"securityContext":{"runAsUser":0}}}' --restart=Never -- true; then
+            echo "Pod Security Admission did not reject a root pod" && exit 1
+          fi
+          echo "Root pod rejected as expected"
+
+      - name: Push image to GitHub Container Registry
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMAGE="ghcr.io/${{ github.repository_owner }}/secure-api"
+          docker tag "$IMAGE_LOCAL" "$IMAGE:${{ github.sha }}"
+          docker tag "$IMAGE_LOCAL" "$IMAGE:latest"
+          docker push "$IMAGE:${{ github.sha }}"
+          docker push "$IMAGE:latest"

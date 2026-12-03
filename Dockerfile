@@ -1,14 +1,15 @@
 # Multi-stage build: dependencies are installed in a builder stage,
-# the runtime image only contains the virtualenv and the app, and runs as non-root.
+# the runtime image only contains the virtualenv and the app, has no package manager for Python, and runs as non-root.
 FROM python:3.13-slim AS builder
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /build
 COPY requirements.txt .
-RUN python -m venv /venv && /venv/bin/pip install --upgrade pip && /venv/bin/pip install -r requirements.txt
+RUN python -m venv /venv && /venv/bin/pip install --upgrade pip && /venv/bin/pip install -r requirements.txt \n    && /venv/bin/python -m pip uninstall -y pip
 
 FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/venv/bin:$PATH"
-RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
+# Apply Debian security updates, and drop pip/setuptools: not needed at runtime, and they ship vulnerable vendored libraries.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*     && python -m pip uninstall -y pip setuptools wheel     && groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
 COPY --from=builder /venv /venv
 WORKDIR /srv
 COPY app ./app

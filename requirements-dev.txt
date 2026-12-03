@@ -1,4 +1,4 @@
 -r requirements.txt
 pytest>=8.3
-httpx>=0.28
+httpx>=0.29.0
 bandit>=1.8
